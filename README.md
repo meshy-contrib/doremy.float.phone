@@ -39,6 +39,8 @@ Float Phone 是一个以 Next.js、React、TypeScript 构建的手机式 AI 互�
 | 现实桥与设备联动 | `components/reality-bridge-app.tsx`、`lib/reality-bridge/*`、Android 原生桥 | 具体动作受平台 API、权限、设备能力和外部服务限制；桥接接口存在不代表每项动作已实机验收 |
 | Android Shell | `android-shell/app/src/main` | WebView 壳及原生通知、回复、通话、小组件、截屏、设备感知/动作等入口；需安装对应 APK 并按设备逐项验收 |
 
+在筑境的「生成模型」中，可选 Tripo（默认）或 Meshy，并填写该服务商的 API Key。Meshy 支持文字、单图和 2–4 张多视角图片生成带贴图的 GLB；角色化身的自动绑骨动画仍仅由 Tripo 提供。
+
 ### 生活系统：主动消息的启用条件与边界
 
 源码中的 `LIFE_PROACTIVE_MESSAGES_ENABLED` 已恢复为 `true`，生活设置里也有独立的「后台主动消息」开关、消息间隔和现场安静时长。但**代码开启不等于你的设备已经能收到后台消息**，实际送达取决于：

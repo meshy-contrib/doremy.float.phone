@@ -15,9 +15,16 @@ interface Props {
   onModelAdded: () => void;
 }
 
-const API_KEY_STORAGE = "wb-tripo-api-key";
+type Provider = "tripo" | "meshy";
+
+const PROVIDER_STORAGE = "wb-3d-provider";
+const API_KEY_STORAGE: Record<Provider, string> = {
+  tripo: "wb-tripo-api-key",
+  meshy: "wb-meshy-api-key",
+};
 
 export default function GenerateModal({ open, categories, characters = [], onClose, onModelAdded }: Props) {
+  const [provider, setProvider] = useState<Provider>("tripo");
   const [apiKey, setApiKey] = useState("");
   const [keyStatus, setKeyStatus] = useState<"" | "checking" | "ok" | "fail">("");
   const [mode, setMode] = useState<"text" | "image" | "avatar">("text");
@@ -41,21 +48,33 @@ export default function GenerateModal({ open, categories, characters = [], onClo
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const stored = kvGet(API_KEY_STORAGE);
-    if (stored) setApiKey(stored);
+    const storedProvider = kvGet(PROVIDER_STORAGE) === "meshy" ? "meshy" : "tripo";
+    setProvider(storedProvider);
+    setApiKey(kvGet(API_KEY_STORAGE[storedProvider]) || "");
   }, []);
+
+  function selectProvider(next: Provider) {
+    if (next === provider) return;
+    setProvider(next);
+    kvSet(PROVIDER_STORAGE, next);
+    setApiKey(kvGet(API_KEY_STORAGE[next]) || "");
+    setKeyStatus("");
+    setProgress("");
+    setResultUrl(null);
+    setStatus("idle");
+  }
 
   function saveApiKey(key: string) {
     setApiKey(key);
     setKeyStatus("");
-    kvSet(API_KEY_STORAGE, key);
+    kvSet(API_KEY_STORAGE[provider], key);
   }
 
   async function verifyApiKey() {
     if (!apiKey.trim()) return;
     setKeyStatus("checking");
     try {
-      const res = await fetch("/api/tripo/verify", {
+      const res = await fetch(`/api/${provider}/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ apiKey }),
@@ -74,13 +93,13 @@ export default function GenerateModal({ open, categories, characters = [], onClo
     queued: "排队中", running: "生成中", success: "完成", failed: "失败", pending: "等待中",
   };
 
-  /** 轮询任务状态（8s 间隔省函数调用；页面切后台时暂停）。成功返回结果（含 Tripo 模型直链），失败抛错。 */
+  /** 轮询任务状态（8s 间隔省函数调用；页面切后台时暂停）。成功返回结果，失败抛错。 */
   async function pollTaskStatus(taskId: string, stageLabel: string): Promise<{ modelUrl?: string }> {
     let consecutiveErrors = 0;
     for (let i = 0; i < 90; i++) {
       await new Promise((r) => setTimeout(r, 8000));
       if (typeof document !== "undefined" && document.hidden) { i--; continue; }
-      const res = await fetch(`/api/tripo/status/${taskId}`, {
+      const res = await fetch(`/api/${provider}/status/${encodeURIComponent(taskId)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ apiKey }),
@@ -108,7 +127,7 @@ export default function GenerateModal({ open, categories, characters = [], onClo
     throw new Error(`${stageLabel}超时`);
   }
 
-  /** 浏览器直连 Tripo 下载模型 + 客户端减面/缩贴图（不经过服务器，不耗 Netlify 额度）。 */
+  /** 浏览器直连服务商下载模型 + 客户端减面/缩贴图（不经过服务器，不耗 Netlify 额度）。 */
   async function downloadAndOptimize(modelUrl: string, hasAnimation: boolean): Promise<Blob> {
     setProgress("下载模型…");
     const glbRes = await fetch(modelUrl);
@@ -123,6 +142,13 @@ export default function GenerateModal({ open, categories, characters = [], onClo
   }
 
   async function pollAndDownload(taskId: string) {
+    if (provider === "meshy") {
+      const { modelUrl } = await pollTaskStatus(taskId, "模型");
+      if (!modelUrl) throw new Error("任务未返回 GLB 模型");
+      await finishModelDownload(modelUrl);
+      return;
+    }
+
     for (let i = 0; i < 90; i++) {
       await new Promise((r) => setTimeout(r, 8000));
       if (typeof document !== "undefined" && document.hidden) { i--; continue; }
@@ -145,18 +171,8 @@ export default function GenerateModal({ open, categories, characters = [], onClo
       setProgress(pct != null && pct > 0 ? `${label} ${pct}%` : label);
 
       if (data.status === "success" && data.modelUrl) {
-        // 浏览器直连 Tripo 下载 + 客户端优化；跨域被拒时给手动下载兜底
-        try {
-          const blob = await downloadAndOptimize(data.modelUrl, false);
-          setResultBlob(blob);
-          setStatus("done");
-          return;
-        } catch {
-          setResultUrl(data.modelUrl);
-          setStatus("failed");
-          setProgress("自动下载失败，请手动下载后通过「导入模型」添加");
-          return;
-        }
+        await finishModelDownload(data.modelUrl);
+        return;
       }
       if (data.status === "failed" || data.status === "cancelled") {
         setStatus("failed");
@@ -166,6 +182,18 @@ export default function GenerateModal({ open, categories, characters = [], onClo
     }
     setStatus("failed");
     setProgress("超时");
+  }
+
+  async function finishModelDownload(modelUrl: string) {
+    try {
+      const blob = await downloadAndOptimize(modelUrl, false);
+      setResultBlob(blob);
+      setStatus("done");
+    } catch {
+      setResultUrl(modelUrl);
+      setStatus("failed");
+      setProgress("自动下载失败，请手动下载后通过「导入模型」添加");
+    }
   }
 
   async function handleGenerate() {
@@ -190,10 +218,10 @@ export default function GenerateModal({ open, categories, characters = [], onClo
         files.forEach((f) => form.append("files", f));
         form.append("apiKey", apiKey);
         form.append("faceLimit", String(faceLimit));
-        const res = await fetch("/api/tripo/generate", { method: "POST", body: form });
+        const res = await fetch(`/api/${provider}/generate`, { method: "POST", body: form });
         const data = await res.json();
         if (!data.taskId) throw new Error(data.error || "提交失败");
-        if (animateAvatar) {
+        if (provider === "tripo" && animateAvatar) {
           // 动画链：基础模型（不落盘）→ 自动绑骨 → 套走路动画（跳过减面，保护骨骼）
           await pollTaskStatus(data.taskId, "基础模型");
           setProgress("提交自动绑骨…");
@@ -225,7 +253,7 @@ export default function GenerateModal({ open, categories, characters = [], onClo
       } else if (mode === "text") {
         if (!prompt.trim()) { setProgress("请输入描述"); setStatus("idle"); return; }
         setModelName(prompt.trim());
-        const res = await fetch("/api/tripo/generate", {
+        const res = await fetch(`/api/${provider}/generate`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ prompt: prompt.trim(), apiKey, faceLimit }),
@@ -241,7 +269,7 @@ export default function GenerateModal({ open, categories, characters = [], onClo
         imageFiles.forEach((f) => form.append("files", f));
         form.append("apiKey", apiKey);
         form.append("faceLimit", String(faceLimit));
-        const res = await fetch("/api/tripo/generate", { method: "POST", body: form });
+        const res = await fetch(`/api/${provider}/generate`, { method: "POST", body: form });
         const data = await res.json();
         if (!data.taskId) throw new Error(data.error || "提交失败");
         setProgress("生成中...");
@@ -292,6 +320,21 @@ export default function GenerateModal({ open, categories, characters = [], onClo
           <button className="wb-float-close" onClick={resetAndClose}>✕</button>
         </div>
 
+        <div className="wb-modal-section">
+          <div className="wb-modal-tabs">
+            <button
+              className={provider === "tripo" ? "active" : ""}
+              onClick={() => selectProvider("tripo")}
+              disabled={status === "generating" || status === "done" || keyStatus === "checking"}
+            >Tripo</button>
+            <button
+              className={provider === "meshy" ? "active" : ""}
+              onClick={() => selectProvider("meshy")}
+              disabled={status === "generating" || status === "done" || keyStatus === "checking"}
+            >Meshy</button>
+          </div>
+        </div>
+
         {/* API Key */}
         <div className="wb-modal-section">
           <label className="wb-modal-label">API Key</label>
@@ -300,7 +343,7 @@ export default function GenerateModal({ open, categories, characters = [], onClo
               className="wb-modal-input"
               style={{ flex: 1 }}
               type="password"
-              placeholder="输入 Tripo API Key"
+              placeholder={provider === "tripo" ? "输入 Tripo API Key" : "输入 Meshy API Key"}
               value={apiKey}
               onChange={(e) => saveApiKey(e.target.value)}
             />
@@ -432,7 +475,7 @@ export default function GenerateModal({ open, categories, characters = [], onClo
                   ? <div className="wb-modal-images" style={{ marginTop: 8 }}><div className="wb-modal-img-item"><img src={avatarCharacter.avatar} alt="" /></div></div>
                   : <span className="wb-modal-hint" style={{ marginTop: 8 }}>该角色没有头像，请改用上传立绘</span>
               )}
-              <label className="wb-modal-hint" style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", marginTop: 8 }}>
+              {provider === "tripo" ? <label className="wb-modal-hint" style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", marginTop: 8 }}>
                 <input
                   type="checkbox"
                   checked={animateAvatar}
@@ -440,7 +483,7 @@ export default function GenerateModal({ open, categories, characters = [], onClo
                   disabled={status === "generating"}
                 />
                 生成后自动绑骨+走路动画（多消耗额度，化身可在场景中走动）
-              </label>
+              </label> : <span className="wb-modal-hint">自动绑骨动画仅 Tripo 支持</span>}
               <span className="wb-modal-hint">
                 立绘建议：全身、自然站姿/T-pose、无遮挡——大头照会生成奇怪的半身像
               </span>
@@ -485,7 +528,7 @@ export default function GenerateModal({ open, categories, characters = [], onClo
                 </div>
               )}
               <span className="wb-modal-hint">
-                1张=单图生成 · 多张=多视角生成（效果更好）
+                {provider === "meshy" ? "1 张=单图生成 · 2–4 张=多视角生成" : "1张=单图生成 · 多张=多视角生成（效果更好）"}
               </span>
             </>
           )}
